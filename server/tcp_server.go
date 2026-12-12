@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"strings"
 	"time"
 )
@@ -89,7 +90,11 @@ func (s *AgentServer) handleConnection(conn net.Conn) {
 	var metadata strings.Builder
 	fmt.Fprintf(&metadata, "You are connecting via: IPv%d\n", family)
 	for index, monitor := range monitors {
-		payload := map[string]any{"name": monitor.Name, "host": monitor.Host, "interval": monitor.Interval, "type": monitor.Type, "monitor": index}
+		host := monitor.Host
+		if monitor.Type == "tcp" {
+			host = tcpMonitorAddress(host)
+		}
+		payload := map[string]any{"name": monitor.Name, "host": host, "interval": monitor.Interval, "type": monitor.Type, "monitor": index}
 		data, _ := json.Marshal(payload)
 		metadata.Write(data)
 		metadata.WriteByte('\n')
@@ -97,6 +102,8 @@ func (s *AgentServer) handleConnection(conn net.Conn) {
 	if _, err := io.WriteString(conn, metadata.String()); err != nil {
 		return
 	}
+	legacyNames := legacyMonitorOrder(monitors)
+	reportedFields := make(map[string]*reportedField)
 
 	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 	scanner := bufio.NewScanner(reader)
@@ -105,14 +112,23 @@ func (s *AgentServer) handleConnection(conn net.Conn) {
 		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 		line := strings.TrimSpace(scanner.Text())
 		switch {
+		case line == "monitors end":
+			// Only clients requesting a boundary receive it. Writes on this
+			// stream follow all the monitor records sent above.
+			if _, err := io.WriteString(conn, "monitors end\n"); err != nil {
+				return
+			}
 		case strings.HasPrefix(line, "update"):
-			body := strings.TrimSpace(strings.TrimPrefix(line, "update"))
-			var update AgentStats
-			if err := json.Unmarshal([]byte(body), &update); err != nil {
+			body := []byte(strings.TrimSpace(strings.TrimPrefix(line, "update")))
+			update, err := decodeAgentStats(body, reportedFields)
+			if err != nil {
 				if s.app.agentPong(username, connectionID) {
 					_, _ = io.WriteString(conn, "1\n")
 				}
 				continue
+			}
+			if len(legacyNames) != 0 {
+				update.MonitorResults = legacyMonitorResults(legacyNames, update.Custom)
 			}
 			if !s.app.updateAgent(username, connectionID, update) {
 				return
@@ -132,6 +148,83 @@ func (s *AgentServer) handleConnection(conn net.Conn) {
 	if err := scanner.Err(); err != nil {
 		s.app.logger.Printf("agent connection error for %s: %v", username, err)
 	}
+}
+
+var liveAgentMetrics = [...]string{
+	"uptime", "load_1", "load_5", "load_15", "ping_10010", "ping_189", "ping_10086",
+	"time_10010", "time_189", "time_10086", "tcp", "udp", "process", "thread",
+	"network_rx", "network_tx", "cpu", "memory_total", "memory_used", "swap_total", "swap_used",
+	"hdd_total", "hdd_used", "io_read", "io_write",
+}
+
+// A non-null field decodes to a pointer to this zero-size type. Its value
+// has already been decoded into AgentStats, so there is no need to copy it.
+type reportedField struct{}
+
+func (*reportedField) UnmarshalJSON([]byte) error { return nil }
+
+func decodeAgentStats(body []byte, reported map[string]*reportedField) (AgentStats, error) {
+	// An omitted traffic counter cannot establish a billing baseline. Zero can.
+	update := AgentStats{NetworkIn: -1, NetworkOut: -1}
+	if err := json.Unmarshal(body, &update); err != nil {
+		return AgentStats{}, err
+	}
+	// Keep the original values for watchdogs and API consumers. The dashboard
+	// also needs to know which zeroes came from absent or null JSON fields.
+	clear(reported)
+	if err := json.Unmarshal(body, &reported); err != nil {
+		return AgentStats{}, err
+	}
+	for key, value := range reported {
+		// Struct decoding accepts case-insensitive field names.
+		if canonical := strings.ToLower(key); key != canonical && value != nil {
+			reported[canonical] = value
+		}
+	}
+	for _, name := range liveAgentMetrics {
+		if reported[name] != nil {
+			continue
+		}
+		switch name {
+		case "tcp", "udp", "process", "thread":
+			name += "_count"
+		}
+		update.missingMetrics = append(update.missingMetrics, name)
+	}
+	return update, nil
+}
+
+// Official legacy clients serialize their configured names in sorted order.
+// Use the exact names from this handshake when one contains the separator.
+func legacyMonitorOrder(monitors []MonitorConfig) []string {
+	for _, monitor := range monitors {
+		if strings.Contains(monitor.Name, ";") {
+			names := make([]string, len(monitors))
+			for i, entry := range monitors {
+				names[i] = entry.Name
+			}
+			sort.Strings(names)
+			return names
+		}
+	}
+	return nil
+}
+
+func legacyMonitorResults(names []string, custom string) [][2]string {
+	var results [][2]string
+	for i, name := range names {
+		rest, ok := strings.CutPrefix(custom, name+"=")
+		if !ok {
+			return nil
+		}
+		value, remaining, more := strings.Cut(rest, ";")
+		if more != (i+1 < len(names)) {
+			return nil
+		}
+		results = append(results, [2]string{name, value})
+		custom = remaining
+	}
+	return results
 }
 
 func remoteFamily(address net.Addr) int {
@@ -174,7 +267,7 @@ func (a *App) connectAgent(username, password string, conn net.Conn, family int)
 	node.Connected = true
 	node.Connection = conn
 	node.ConnectionID = id
-	node.Family = family
+	node.OfflineDue = time.Time{}
 	node.HasUpdate = false
 	node.Pong = false
 	node.Online4 = family == 4
@@ -185,7 +278,7 @@ func (a *App) connectAgent(username, password string, conn net.Conn, family int)
 func (a *App) disconnectAgent(username string, conn net.Conn, connectionID uint64) {
 	a.nodeMu.Lock()
 	node := a.nodes[username]
-	if node == nil || node.ConnectionID != connectionID || node.Connection != conn {
+	if node == nil || !node.Connected || node.ConnectionID != connectionID || node.Connection != conn {
 		a.nodeMu.Unlock()
 		return
 	}
@@ -195,30 +288,13 @@ func (a *App) disconnectAgent(username string, conn net.Conn, connectionID uint6
 	node.Online6 = false
 	node.HasUpdate = false
 	node.Pong = false
+	a.scheduleOfflineCheck(node)
 	a.nodeMu.Unlock()
-	go a.checkAgentOffline(username, connectionID)
-}
-
-func (a *App) checkAgentOffline(username string, connectionID uint64) {
-	const offlineChecks = 4
-	for check := 0; check < offlineChecks; check++ {
-		select {
-		case <-a.ctx.Done():
-			return
-		case <-time.After(15 * time.Second):
-		}
-		a.nodeMu.RLock()
-		current := a.nodes[username]
-		stillOffline := current != nil && !current.Connected && current.ConnectionID == connectionID
-		a.nodeMu.RUnlock()
-		if !stillOffline {
-			return
-		}
-	}
-	a.evaluateWatchdogs(username, true)
 }
 
 func (a *App) updateAgent(username string, connectionID uint64, update AgentStats) bool {
+	in, out := update.interfaceReadings()
+	update.TrafficCounters, update.TrafficStandby = nil, nil
 	a.nodeMu.Lock()
 	node := a.nodes[username]
 	if node == nil || !node.Connected || node.ConnectionID != connectionID {
@@ -236,7 +312,16 @@ func (a *App) updateAgent(username string, connectionID uint64, update AgentStat
 	}
 	node.Stats = update
 	node.HasUpdate = true
-	node.LastUpdate = time.Now()
+	now := time.Now()
+	period := trafficPeriodStart(now, node.Config.MonthStart)
+	node.TrafficIn.update(update.NetworkIn, update.Uptime, period, now, in)
+	node.TrafficOut.update(update.NetworkOut, update.Uptime, period, now, out)
+	if update.TrafficUnavailable {
+		node.TrafficIn.Unavailable, node.TrafficOut.Unavailable = true, true
+	}
+	if update.TrafficOverlap && update.NetworkIn >= 0 && update.NetworkOut >= 0 {
+		node.TrafficIn.NeedsReview, node.TrafficOut.NeedsReview = true, true
+	}
 	a.nodeMu.Unlock()
 	a.evaluateWatchdogs(username, false)
 	return true

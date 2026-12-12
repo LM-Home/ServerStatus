@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -12,16 +14,16 @@ import (
 	"github.com/expr-lang/expr"
 )
 
-func compileWatchdog(rule WatchdogConfig, index int) (CompiledWatchdog, error) {
+func compileWatchdog(rule WatchdogConfig) (CompiledWatchdog, error) {
 	normalized := normalizeLegacyExpression(rule.Rule)
 	program, err := expr.Compile(normalized, expr.Env(WatchdogEnvironment{}))
 	if err != nil {
 		return CompiledWatchdog{}, err
 	}
+	identity, _ := json.Marshal([3]string{rule.Name, normalized, rule.Callback})
 	return CompiledWatchdog{
 		WatchdogConfig: rule,
-		Key:            fmt.Sprintf("%d:%s", index, rule.Name),
-		Normalized:     normalized,
+		Key:            fmt.Sprintf("%x", sha256.Sum256(identity)),
 		Program:        program,
 	}, nil
 }
@@ -70,8 +72,76 @@ func normalizeLegacyExpression(input string) string {
 	return output.String()
 }
 
+func copyWatchdogCooldowns(dst, src map[string]time.Time, rules []CompiledWatchdog) {
+	if len(src) == 0 {
+		return
+	}
+	// A unique rule keeps its cooldown on an interval-only edit. This also
+	// migrates older snapshots which stored a singleton without an interval.
+	type previousRule struct {
+		count int
+		last  time.Time
+	}
+	previous := make(map[string]previousRule)
+	for key, last := range src {
+		family, _, _ := strings.Cut(key, ":")
+		previous[family] = previousRule{count: previous[family].count + 1, last: last}
+	}
+	current := make(map[string]int)
+	for _, rule := range rules {
+		family, _, _ := strings.Cut(rule.Key, ":")
+		current[family]++
+	}
+	for _, rule := range rules {
+		if last, ok := src[rule.Key]; ok {
+			dst[rule.Key] = last
+			continue
+		}
+		family, _, _ := strings.Cut(rule.Key, ":")
+		if old := previous[family]; old.count == 1 && current[family] == 1 {
+			dst[rule.Key] = old.last
+		}
+	}
+}
+
+// 客户端断开后每 15 秒复核一次是否重连，连续 4 次仍未重连才计算离线规则；
+// 中途重连则取消离线判定（上游为断开 25 秒后单次判定）。
+const (
+	offlineGrace  = 4 * 15 * time.Second
+	offlineChecks = 4
+)
+
+// The caller holds nodeMu. A reload carries the deadline to the replacement
+// node, while a newer connection clears it before an old timer can fire.
+func (a *App) scheduleOfflineCheck(node *NodeState) {
+	node.OfflineDue = time.Now().Add(offlineGrace)
+	username := node.Config.Username
+	go a.checkAgentOffline(username)
+}
+
+// checkAgentOffline 在断开宽限期内反复确认节点没有重连；期间一旦重连立即
+// 放弃本次离线判定。热重载/重启会携带 OfflineDue 并重新进入这里，因此这里
+// 只看节点是否仍处于断开状态，不看连接 ID——换连接后的新断开由新一次
+// scheduleOfflineCheck 负责，evaluateWatchdogs 也会按 OfflineDue 拒绝过早的判定。
+func (a *App) checkAgentOffline(username string) {
+	for check := 0; check < offlineChecks; check++ {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-time.After(15 * time.Second):
+		}
+		a.nodeMu.RLock()
+		current := a.nodes[username]
+		stillOffline := current != nil && !current.Connected
+		a.nodeMu.RUnlock()
+		if !stillOffline {
+			return
+		}
+	}
+	a.evaluateWatchdogs(username, true)
+}
+
 func (a *App) evaluateWatchdogs(username string, offline bool) {
-	runtime := a.RuntimeSnapshot()
 	now := time.Now()
 	type pendingAlert struct {
 		rule WatchdogConfig
@@ -79,18 +149,29 @@ func (a *App) evaluateWatchdogs(username string, offline bool) {
 	}
 	pending := make([]pendingAlert, 0)
 
+	a.configMu.RLock()
+	rules := a.runtime.Watchdogs
 	a.nodeMu.Lock()
+	a.configMu.RUnlock()
 	node := a.nodes[username]
-	if node == nil || (!offline && !node.Connected) || (offline && node.Connected) {
+	if a.ctx.Err() != nil || node == nil || node.Config.Disabled || node.Connected == offline {
 		a.nodeMu.Unlock()
 		return
 	}
 	stats := node.Stats
 	if offline {
+		if node.OfflineDue.IsZero() || now.Before(node.OfflineDue) {
+			a.nodeMu.Unlock()
+			return
+		}
+		node.OfflineDue = time.Time{}
 		stats = AgentStats{}
 	}
-	environment := watchdogEnvironment(node.Config, stats, node.Online4, node.Online6, node.LastNetworkIn, node.LastNetworkOut)
-	for _, rule := range runtime.Watchdogs {
+	stats.NetworkIn, stats.NetworkOut = node.TrafficIn.Last, node.TrafficOut.Last
+	period := trafficPeriodStart(now, node.Config.MonthStart)
+	environment := watchdogEnvironment(node.Config, stats, node.Online4, node.Online6,
+		stats.NetworkIn-node.TrafficIn.usage(period), stats.NetworkOut-node.TrafficOut.usage(period))
+	for _, rule := range rules {
 		result, err := expr.Run(rule.Program, environment)
 		if err != nil || !expressionTruthy(result) {
 			continue
@@ -105,8 +186,14 @@ func (a *App) evaluateWatchdogs(username string, offline bool) {
 	}
 	a.nodeMu.Unlock()
 
+	if len(pending) > 0 {
+		// Persist the cooldown before delivering callbacks, including when the
+		// service restarts before the next periodic flush.
+		if err := a.PersistStats(); err != nil {
+			a.logger.Printf("persist watchdog cooldown for %q: %v", username, err)
+		}
+	}
 	for _, alert := range pending {
-		alert := alert
 		go func() {
 			message := fmt.Sprintf("📛 告警名称: %s\n"+
 				"⏱️ 告警时间: %s\n"+
@@ -122,41 +209,43 @@ func (a *App) evaluateWatchdogs(username string, offline bool) {
 }
 
 type WatchdogEnvironment struct {
-	Username       string  `expr:"username"`
-	Name           string  `expr:"name"`
-	NodeType       string  `expr:"type"`
-	Host           string  `expr:"host"`
-	Location       string  `expr:"location"`
-	Load1          float64 `expr:"load_1"`
-	Load5          float64 `expr:"load_5"`
-	Load15         float64 `expr:"load_15"`
-	Ping10010      float64 `expr:"ping_10010"`
-	Ping189        float64 `expr:"ping_189"`
-	Ping10086      float64 `expr:"ping_10086"`
-	Time10010      float64 `expr:"time_10010"`
-	Time189        float64 `expr:"time_189"`
-	Time10086      float64 `expr:"time_10086"`
-	TCPCount       float64 `expr:"tcp_count"`
-	UDPCount       float64 `expr:"udp_count"`
-	ProcessCount   float64 `expr:"process_count"`
-	ThreadCount    float64 `expr:"thread_count"`
-	NetworkRX      float64 `expr:"network_rx"`
-	NetworkTX      float64 `expr:"network_tx"`
-	NetworkIn      float64 `expr:"network_in"`
-	NetworkOut     float64 `expr:"network_out"`
-	LastNetworkIn  float64 `expr:"last_network_in"`
-	LastNetworkOut float64 `expr:"last_network_out"`
-	MemoryTotal    float64 `expr:"memory_total"`
-	MemoryUsed     float64 `expr:"memory_used"`
-	SwapTotal      float64 `expr:"swap_total"`
-	SwapUsed       float64 `expr:"swap_used"`
-	HDDTotal       float64 `expr:"hdd_total"`
-	HDDUsed        float64 `expr:"hdd_used"`
-	IORead         float64 `expr:"io_read"`
-	IOWrite        float64 `expr:"io_write"`
-	CPU            float64 `expr:"cpu"`
-	Online4        float64 `expr:"online4"`
-	Online6        float64 `expr:"online6"`
+	Username        string  `expr:"username"`
+	Name            string  `expr:"name"`
+	NodeType        string  `expr:"type"`
+	Host            string  `expr:"host"`
+	Location        string  `expr:"location"`
+	Load1           float64 `expr:"load_1"`
+	Load5           float64 `expr:"load_5"`
+	Load15          float64 `expr:"load_15"`
+	Ping10010       float64 `expr:"ping_10010"`
+	Ping189         float64 `expr:"ping_189"`
+	Ping10086       float64 `expr:"ping_10086"`
+	Time10010       float64 `expr:"time_10010"`
+	Time189         float64 `expr:"time_189"`
+	Time10086       float64 `expr:"time_10086"`
+	TCPCount        float64 `expr:"tcp_count"`
+	UDPCount        float64 `expr:"udp_count"`
+	ProcessCount    float64 `expr:"process_count"`
+	ThreadCount     float64 `expr:"thread_count"`
+	NetworkRX       float64 `expr:"network_rx"`
+	NetworkTX       float64 `expr:"network_tx"`
+	NetworkIn       float64 `expr:"network_in"`
+	NetworkOut      float64 `expr:"network_out"`
+	LastNetworkIn   float64 `expr:"last_network_in"`
+	LastNetworkOut  float64 `expr:"last_network_out"`
+	MonthNetworkIn  float64 `expr:"month_network_in"`
+	MonthNetworkOut float64 `expr:"month_network_out"`
+	MemoryTotal     float64 `expr:"memory_total"`
+	MemoryUsed      float64 `expr:"memory_used"`
+	SwapTotal       float64 `expr:"swap_total"`
+	SwapUsed        float64 `expr:"swap_used"`
+	HDDTotal        float64 `expr:"hdd_total"`
+	HDDUsed         float64 `expr:"hdd_used"`
+	IORead          float64 `expr:"io_read"`
+	IOWrite         float64 `expr:"io_write"`
+	CPU             float64 `expr:"cpu"`
+	Online4         float64 `expr:"online4"`
+	Online6         float64 `expr:"online6"`
 }
 
 func watchdogEnvironment(config ServerConfig, stats AgentStats, online4, online6 bool, lastNetworkIn, lastNetworkOut int64) WatchdogEnvironment {
@@ -174,8 +263,9 @@ func watchdogEnvironment(config ServerConfig, stats AgentStats, online4, online6
 		TCPCount: float64(stats.TCPCount), UDPCount: float64(stats.UDPCount),
 		ProcessCount: float64(stats.ProcessCount), ThreadCount: float64(stats.ThreadCount),
 		NetworkRX: float64(stats.NetworkRX), NetworkTX: float64(stats.NetworkTX),
-		NetworkIn: float64(stats.NetworkIn), NetworkOut: float64(stats.NetworkOut),
+		NetworkIn: float64(max(0, stats.NetworkIn)), NetworkOut: float64(max(0, stats.NetworkOut)),
 		LastNetworkIn: float64(lastNetworkIn), LastNetworkOut: float64(lastNetworkOut),
+		MonthNetworkIn: float64(stats.NetworkIn - lastNetworkIn), MonthNetworkOut: float64(stats.NetworkOut - lastNetworkOut),
 		MemoryTotal: float64(stats.MemoryTotal), MemoryUsed: float64(stats.MemoryUsed),
 		SwapTotal: float64(stats.SwapTotal), SwapUsed: float64(stats.SwapUsed),
 		HDDTotal: float64(stats.HDDTotal), HDDUsed: float64(stats.HDDUsed),

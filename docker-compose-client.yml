@@ -8,6 +8,13 @@ services:
     restart: unless-stopped
     network_mode: host
     pid: host
+    volumes:
+      - type: bind
+        source: /etc/os-release
+        target: /run/host/os-release
+        read_only: true
+        bind:
+          create_host_path: false
     environment:
       SERVER: "${SERVER:-127.0.0.1}"
       # 注意：USER 会被 docker compose 在宿主机环境中先插值。
@@ -18,6 +25,7 @@ services:
       PORT: "${PORT:-35601}"
       PASSWORD: "${PASSWORD:-USER_DEFAULT_PASSWORD}"
       INTERVAL: "${INTERVAL:-1}"
+      TRAFFIC_INTERFACES: "${TRAFFIC_INTERFACES:-}"
       PROBEPORT: "${PROBEPORT:-80}"
       PROBE_PROTOCOL_PREFER: "${PROBE_PROTOCOL_PREFER:-ipv4}"
       PING_PACKET_HISTORY_LEN: "${PING_PACKET_HISTORY_LEN:-100}"

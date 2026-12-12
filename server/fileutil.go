@@ -30,16 +30,11 @@ func readConfig(path string) (ConfigDocument, RuntimeConfig, error) {
 }
 
 func marshalIndented(value any) ([]byte, error) {
-	data, err := jsonMarshalIndent(value)
+	data, err := json.MarshalIndent(value, "", "\t")
 	if err != nil {
 		return nil, err
 	}
 	return append(data, '\n'), nil
-}
-
-// jsonMarshalIndent is a variable so file-writing failure paths can be tested.
-var jsonMarshalIndent = func(value any) ([]byte, error) {
-	return json.MarshalIndent(value, "", "\t")
 }
 
 func writeConfig(path string, doc ConfigDocument) error {
@@ -75,6 +70,8 @@ func writeStatsFile(path string, value any) error {
 	return atomicWrite(path, data, 0o644, false)
 }
 
+var errDirectorySyncAfterRename = errors.New("file replaced but directory sync failed")
+
 func atomicWrite(path string, data []byte, mode os.FileMode, allowBusyFallback bool) error {
 	directory := filepath.Dir(path)
 	tmp, err := os.CreateTemp(directory, ".serverstatus-*.tmp")
@@ -100,7 +97,10 @@ func atomicWrite(path string, data []byte, mode os.FileMode, allowBusyFallback b
 		return err
 	}
 	if err := os.Rename(tmpPath, path); err == nil {
-		return syncDirectory(directory)
+		if err := syncDirectory(directory); err != nil {
+			return errors.Join(errDirectorySyncAfterRename, err)
+		}
+		return nil
 	} else if !allowBusyFallback || !errors.Is(err, syscall.EBUSY) {
 		return err
 	}

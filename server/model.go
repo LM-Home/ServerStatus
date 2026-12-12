@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/expr-lang/expr/vm"
 )
@@ -53,9 +55,8 @@ type WatchdogConfig struct {
 
 type CompiledWatchdog struct {
 	WatchdogConfig
-	Key        string
-	Normalized string
-	Program    *vm.Program
+	Key     string
+	Program *vm.Program
 }
 
 type RuntimeConfig struct {
@@ -66,39 +67,49 @@ type RuntimeConfig struct {
 }
 
 type AgentStats struct {
-	Uptime       int64   `json:"uptime"`
-	Load1        float64 `json:"load_1"`
-	Load5        float64 `json:"load_5"`
-	Load15       float64 `json:"load_15"`
-	Ping10010    float64 `json:"ping_10010"`
-	Ping189      float64 `json:"ping_189"`
-	Ping10086    float64 `json:"ping_10086"`
-	Time10010    int64   `json:"time_10010"`
-	Time189      int64   `json:"time_189"`
-	Time10086    int64   `json:"time_10086"`
-	TCPCount     int64   `json:"tcp"`
-	UDPCount     int64   `json:"udp"`
-	ProcessCount int64   `json:"process"`
-	ThreadCount  int64   `json:"thread"`
-	NetworkRX    int64   `json:"network_rx"`
-	NetworkTX    int64   `json:"network_tx"`
-	NetworkIn    int64   `json:"network_in"`
-	NetworkOut   int64   `json:"network_out"`
-	MemoryTotal  int64   `json:"memory_total"`
-	MemoryUsed   int64   `json:"memory_used"`
-	SwapTotal    int64   `json:"swap_total"`
-	SwapUsed     int64   `json:"swap_used"`
-	HDDTotal     int64   `json:"hdd_total"`
-	HDDUsed      int64   `json:"hdd_used"`
-	IORead       int64   `json:"io_read"`
-	IOWrite      int64   `json:"io_write"`
-	CPU          float64 `json:"cpu"`
-	CPUCores     int64   `json:"cpu_cores"`
-	CPUModel     string  `json:"cpu_model"`
-	Custom       string  `json:"custom"`
-	OS           string  `json:"os"`
-	Online4      *bool   `json:"online4"`
-	Online6      *bool   `json:"online6"`
+	missingMetrics []string
+	Uptime         int64       `json:"uptime"`
+	Load1          float64     `json:"load_1"`
+	Load5          float64     `json:"load_5"`
+	Load15         float64     `json:"load_15"`
+	Ping10010      float64     `json:"ping_10010"`
+	Ping189        float64     `json:"ping_189"`
+	Ping10086      float64     `json:"ping_10086"`
+	Time10010      int64       `json:"time_10010"`
+	Time189        int64       `json:"time_189"`
+	Time10086      int64       `json:"time_10086"`
+	TCPCount       int64       `json:"tcp"`
+	UDPCount       int64       `json:"udp"`
+	ProcessCount   int64       `json:"process"`
+	ThreadCount    int64       `json:"thread"`
+	NetworkRX      int64       `json:"network_rx"`
+	NetworkTX      int64       `json:"network_tx"`
+	NetworkIn      int64       `json:"network_in"`
+	NetworkOut     int64       `json:"network_out"`
+	MemoryTotal    int64       `json:"memory_total"`
+	MemoryUsed     int64       `json:"memory_used"`
+	SwapTotal      int64       `json:"swap_total"`
+	SwapUsed       int64       `json:"swap_used"`
+	HDDTotal       int64       `json:"hdd_total"`
+	HDDUsed        int64       `json:"hdd_used"`
+	HDDIncomplete  bool        `json:"hdd_incomplete,omitempty"`
+	IORead         int64       `json:"io_read"`
+	IOWrite        int64       `json:"io_write"`
+	CPU            float64     `json:"cpu"`
+	CPUCores       int64       `json:"cpu_cores"`
+	CPUModel       string      `json:"cpu_model"`
+	Custom         string      `json:"custom"`
+	MonitorResults [][2]string `json:"-"`
+	OS             string      `json:"os"`
+	Online4        *bool       `json:"online4"`
+	Online6        *bool       `json:"online6"`
+
+	TrafficCounters    json.RawMessage `json:"traffic_counters,omitempty"`
+	TrafficStandby     json.RawMessage `json:"traffic_standby,omitempty"`
+	TrafficExplicit    bool            `json:"traffic_explicit,omitempty"`
+	TrafficUnavailable bool            `json:"traffic_unavailable,omitempty"`
+	TrafficOverlap     bool            `json:"traffic_overlap,omitempty"`
+	TrafficBootID      string          `json:"traffic_boot_id,omitempty"`
 }
 
 type APIError struct {
@@ -182,15 +193,14 @@ func normalizeConfig(input ConfigDocument) (ConfigDocument, RuntimeConfig, *APIE
 
 	for _, key := range []string{"servers", "monitors", "sslcerts", "watchdog"} {
 		spec := collectionSpecs[key]
-		raw, exists := doc[key]
-		if !exists || raw == nil {
+		raw := doc[key]
+		if raw == nil {
 			raw = []any{}
 		}
 		items, ok := raw.([]any)
 		if !ok {
 			return nil, RuntimeConfig{}, &APIError{Status: 400, Message: key + " must be an array"}
 		}
-		normalized := make([]any, 0, len(items))
 		seen := make(map[string]struct{})
 		for index, rawItem := range items {
 			item, ok := rawItem.(map[string]any)
@@ -199,11 +209,7 @@ func normalizeConfig(input ConfigDocument) (ConfigDocument, RuntimeConfig, *APIE
 			}
 			missing := make([]string, 0)
 			for _, field := range spec.required {
-				value, ok := item[field]
-				text := ""
-				if ok && value != nil {
-					text = strings.TrimSpace(fmt.Sprint(value))
-				}
+				text := strings.TrimSpace(anyString(item[field]))
 				if text == "" {
 					missing = append(missing, field)
 				} else {
@@ -247,16 +253,10 @@ func normalizeConfig(input ConfigDocument) (ConfigDocument, RuntimeConfig, *APIE
 				seen[username] = struct{}{}
 			}
 			if key == "sslcerts" || key == "watchdog" {
-				value := item["callback"]
-				if value == nil {
-					item["callback"] = ""
-				} else {
-					item["callback"] = strings.TrimSpace(fmt.Sprint(value))
-				}
+				item["callback"] = strings.TrimSpace(anyString(item["callback"]))
 			}
-			normalized = append(normalized, item)
 		}
-		doc[key] = normalized
+		doc[key] = items
 	}
 
 	runtime, apiErr := buildRuntimeConfig(doc)
@@ -281,14 +281,134 @@ func buildRuntimeConfig(doc ConfigDocument) (RuntimeConfig, *APIError) {
 		return RuntimeConfig{}, &APIError{Status: 400, Message: "config has invalid field types", Details: map[string]any{"error": err.Error()}}
 	}
 	runtime := RuntimeConfig{Servers: raw.Servers, Monitors: raw.Monitors, SSLCerts: raw.SSLCerts}
+	assignMonitorDisplayNames(runtime.Monitors)
+	occurrences := make(map[string]int)
 	for index, rule := range raw.Watchdogs {
-		compiled, err := compileWatchdog(rule, index)
+		compiled, err := compileWatchdog(rule)
 		if err != nil {
 			return RuntimeConfig{}, &APIError{Status: 400, Message: "watchdog rule is invalid", Details: map[string]any{"index": index, "name": rule.Name, "error": err.Error()}}
 		}
+		// Keep a rule's key independent of how many siblings currently
+		// share its name, condition and destination.
+		key := fmt.Sprintf("%s:%d", compiled.Key, rule.Interval)
+		compiled.Key = fmt.Sprintf("%s:%d", key, occurrences[key])
+		occurrences[key]++
 		runtime.Watchdogs = append(runtime.Watchdogs, compiled)
 	}
 	return runtime, nil
+}
+
+// Older clients need plain host:port in the handshake, also when the
+// configuration uses a tcp:// URL.
+func tcpMonitorAddress(target string) string {
+	if scheme, address, ok := strings.Cut(target, "://"); ok && strings.EqualFold(scheme, "tcp") {
+		return strings.TrimRight(address, "/")
+	}
+	return target
+}
+
+func monitorTargetError(kind, target string) (field, message string) {
+	var host, port string
+	switch kind {
+	case "tcp":
+		address := tcpMonitorAddress(target)
+		// Both official clients split at the last colon, accepting bare IPv6:port too.
+		colon := strings.LastIndexByte(address, ':')
+		if colon < 0 {
+			return "host", "TCP 监测地址必须包含主机和端口（1–65535）"
+		}
+		host, port = address[:colon], address[colon+1:]
+		// Python parses a TCP port with int(), which allows a leading plus.
+		port = strings.TrimPrefix(strings.TrimSpace(port), "+")
+	case "http", "https":
+		// HTTP(S) probes only connect to the host and port. Ignore credentials,
+		// path, query and fragment as the clients do.
+		if scheme, rest, ok := strings.Cut(target, "://"); ok {
+			if !strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https") {
+				return "host", "HTTP 监测地址的协议必须是 http 或 https"
+			}
+			target = rest
+		}
+		if end := strings.IndexAny(target, "/?#"); end >= 0 {
+			target = target[:end]
+		}
+		if at := strings.LastIndexByte(target, '@'); at >= 0 {
+			target = target[at+1:]
+		}
+		if strings.HasPrefix(target, "[") {
+			end := strings.IndexByte(target, ']')
+			if end < 0 || (end+1 < len(target) && target[end+1] != ':') {
+				return "host", "监测地址中的 IPv6 主机格式无效"
+			}
+			host, port = target[:end+1], strings.TrimPrefix(target[end+1:], ":")
+		} else {
+			host, port, _ = strings.Cut(target, ":")
+		}
+	default:
+		return "type", "监测类型必须是 http、https 或 tcp"
+	}
+	bracketed := strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]")
+	if bracketed {
+		host = host[1 : len(host)-1]
+	}
+	if strings.ContainsAny(host, "[]:") || (bracketed && kind != "tcp") {
+		if addr, err := netip.ParseAddr(host); err != nil || !addr.Is6() {
+			return "host", "监测地址中的 IPv6 主机格式无效"
+		}
+	}
+	if host == "" || strings.ContainsAny(host, "/?#@") || strings.ContainsFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return "host", "监测地址必须包含有效的主机名或 IP"
+	}
+	if port != "" || kind == "tcp" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return "host", "监测地址的端口必须是 1–65535 的整数"
+		}
+	}
+	return "", ""
+}
+
+func validateMonitorEdits(previous, next ConfigDocument) *APIError {
+	// Match normalized records, including duplicates, so legacy entries can
+	// survive unrelated edits or reordering without permitting new invalid ones.
+	existing := make(map[string]int)
+	for _, item := range previous["monitors"].([]any) {
+		record, _ := json.Marshal(item)
+		existing[string(record)]++
+	}
+	for index, raw := range next["monitors"].([]any) {
+		record, _ := json.Marshal(raw)
+		if key := string(record); existing[key] > 0 {
+			existing[key]--
+			continue
+		}
+		item := raw.(map[string]any)
+		if field, message := monitorTargetError(item["type"].(string), item["host"].(string)); field != "" {
+			return &APIError{Status: 400, Message: message, Details: map[string]any{"index": index, "field": field}}
+		}
+	}
+	return nil
+}
+
+func assignMonitorDisplayNames(monitors []MonitorConfig) {
+	// Reserve all configured names first, including explicit names such as "web (2)".
+	names := make(map[string]int, len(monitors))
+	for _, monitor := range monitors {
+		names[monitor.Name] = 0
+	}
+	for i, monitor := range monitors {
+		suffix := names[monitor.Name] + 1
+		for suffix > 1 {
+			candidate := fmt.Sprintf("%s (%d)", monitor.Name, suffix)
+			if _, reserved := names[candidate]; !reserved {
+				monitors[i].Name = candidate
+				names[candidate] = 1
+				break
+			}
+			suffix++
+		}
+		names[monitor.Name] = suffix
+	}
 }
 
 func normalizeInteger(raw any, field string, index, fallback int) (int, *APIError) {
@@ -299,23 +419,7 @@ func normalizeInteger(raw any, field string, index, fallback int) (int, *APIErro
 	var err error
 	switch v := raw.(type) {
 	case json.Number:
-		value, err = strconv.ParseInt(v.String(), 10, 64)
-	case float64:
-		if math.Trunc(v) != v {
-			err = fmt.Errorf("not an integer")
-		} else {
-			value = int64(v)
-		}
-	case float32:
-		if math.Trunc(float64(v)) != float64(v) {
-			err = fmt.Errorf("not an integer")
-		} else {
-			value = int64(v)
-		}
-	case int:
-		value = int64(v)
-	case int64:
-		value = v
+		value, err = v.Int64()
 	case string:
 		value, err = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 	default:
